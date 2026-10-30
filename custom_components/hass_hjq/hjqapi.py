@@ -149,10 +149,15 @@ class HJQApi:
             resp = await client.get(api, params=params, headers=headers)
             _LOGGER.debug(await resp.text())
         # print(resp.text)
-        if "data" not in await resp.json():
+        payload = await resp.json()
+        if not payload.get("data"):
+            _LOGGER.warning(f"getLiveAddress 失败: {payload}")
             return None
 
-        return (await resp.json())["data"]["flv"]
+        data = payload["data"]
+        # 服务器返回的签名地址 1 小时后失效，记录过期时间供实体提前续期
+        self.live_expire = int(data.get("liveFlvExpire") or 0) or int(time.time()) + 3300
+        return data.get("flv") or data.get("liveFlv")
 
     async def keep_live_addr(self, base_url, jwt, mac_id):
         api = base_url + "/dcs/device/keepOpenLiveAddress"

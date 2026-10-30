@@ -37,8 +37,6 @@ async def async_setup_entry(
         entities.append(e)
     async_add_entities(entities)
 
-    hass.async_add_hass_job
-
 
 class HeJiaQinCamera(Camera):
     """Representation of a HeJiaQin Camera."""
@@ -56,6 +54,7 @@ class HeJiaQinCamera(Camera):
         self._unique_id = camera["mac_id"]
         self._attr_available = True
         self._stream_source = None
+        self._stream_expire = 0
         self._attr_supported_features = CameraEntityFeature.STREAM
         self._stop_task = False
         # self.hass.async_create_background_task(self.keep_live_addr(), "keep")
@@ -70,10 +69,6 @@ class HeJiaQinCamera(Camera):
     def unique_id(self):
         """Return a unique ID."""
         return self._unique_id
-
-    @property
-    async def use_stream_for_stills(self):
-        return True
 
     @property
     def use_stream_for_stills(self):
@@ -125,10 +120,15 @@ class HeJiaQinCamera(Camera):
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
         """Return a still image response from the camera."""
+        source = await self.stream_source()
+        if not source:
+            return None
         return await async_get_image(
             self.hass,
-            self._input,
+            source,
             output_format=IMAGE_JPEG,
+            width=width,
+            height=height,
         )
 
     async def async_create_stream(self) -> Stream | None:
@@ -151,20 +151,35 @@ class HeJiaQinCamera(Camera):
             _LOGGER.error(f"Error opening stream for {self._name}: {e}")
             return self.stream
 
+    async def async_refresh_stream_source(self) -> str | None:
+        """Fetch a fresh live address and remember when it expires."""
+        addr = await self._api.get_live_addr(
+            self._camera["baseUrl"], self._camera["jwtoken"], self._camera["mac_id"]
+        )
+        if not addr:
+            _LOGGER.warning(f"{self._camera['mac_name']} 获取直播流失败")
+            return None
+        self._stream_source = addr
+        self._stream_expire = self._api.live_expire or int(time.time()) + 3300
+        _LOGGER.info(
+            f"{self._camera['mac_name']} 获取到直播流（{self._stream_expire - int(time.time())}s 后过期）"
+        )
+        _LOGGER.debug(f"{self._camera['mac_name']} 直播流地址：{addr}")
+        return addr
+
     async def stream_source(self) -> str | None:
-        if self._stream_source is None:
-            addr = await self._api.get_live_addr(
-                self._camera["baseUrl"], self._camera["jwtoken"], self._camera["mac_id"]
-            )
-            _LOGGER.info(f"{self._camera["mac_name"]} 获取到直播流：{addr}")
-            self._stream_source = addr
+        # 地址只返回一次有效签名，1 小时后必定失效，提前 60 秒换新地址
+        if not self._stream_source or time.time() >= self._stream_expire - 60:
+            await self.async_refresh_stream_source()
         return self._stream_source
 
     async def async_update(self):
         return
 
     async def check_live_addr(self) -> bool:
-        timeout = aiohttp.ClientTimeout(total=1)
+        if not self._stream_source:
+            return False
+        timeout = aiohttp.ClientTimeout(total=3)
         code = 0
         async with aiohttp.ClientSession(timeout=timeout) as session:
             try:
@@ -180,43 +195,55 @@ class HeJiaQinCamera(Camera):
         _LOGGER.info(f"{self._camera['mac_name']} 开始保活 {self._stream_source}")
 
         while not self._stop_task:
-            if not self.enabled:
-                _LOGGER.info(f"{self._camera['mac_name']} 已被禁用，停止保活循环")
+            if self.hass.is_stopping:
+                _LOGGER.info(f"{self._camera['mac_name']} HA 正在停止，结束保活循环")
                 break
-            if not self._stream_source:
-                _LOGGER.warning(f"{self._camera['mac_name']} 播放地址为空，等待重试...")
-                await asyncio.sleep(10)  # 如果流地址为空，等待 10 秒后重试
-                continue
-
-            if self.hass.states.get(self.entity_id) is None:
+            if self.entity_id is None or self.hass.states.get(self.entity_id) is None:
                 _LOGGER.info(f"{self._camera['mac_name']} 已被删除，停止保活循环")
                 break
+            if not self._stream_source:
+                _LOGGER.warning(f"{self._camera['mac_name']} 播放地址为空，重新获取...")
+                await self.async_refresh_stream_source()
+                await asyncio.sleep(10)
+                continue
 
-            # 检查直播地址是否有效
-            if not await self.check_live_addr():
+            # 地址临近过期（1 小时后失效）或已不可用时换新地址
+            if time.time() >= self._stream_expire - 120 or not await self.check_live_addr():
                 _LOGGER.warning(
-                    f"{self._camera['mac_name']} 播放地址无效，更新地址中..."
+                    f"{self._camera['mac_name']} 播放地址即将过期或已失效，更新地址中..."
                 )
-                # 获取并更新新的流地址
-                cameras = await self._api.get_camera_info()
-                self._camera = [
-                    c for c in cameras if c["mac_id"] == self._camera["mac_id"]
-                ][0]
+                cameras = await self._api.get_camera_info() or []
+                current = [c for c in cameras if c["mac_id"] == self._camera["mac_id"]]
+                if not current:
+                    _LOGGER.warning(f"{self._camera['mac_name']} 已不在设备列表中，稍后重试")
+                    await asyncio.sleep(20)
+                    continue
+                self._camera = current[0]
+                try:
+                    dev_info = await self._api.get_device_info(
+                        self._camera["baseUrl"],
+                        self._camera["jwtoken"],
+                        self._camera["mac_id"],
+                    )
+                    if dev_info:
+                        self._dev_info = dev_info
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug(f"{self._camera['mac_name']} 刷新设备信息失败: {err}")
 
-                addr = await self._api.get_live_addr(
+                addr = await self.async_refresh_stream_source()
+                if addr and self.stream is not None:
+                    self.stream.update_source(addr)
+                    _LOGGER.info(f"{self._camera['mac_name']} 更新播放地址为: {addr}")
+
+            # 调用 API 保持地址活跃状态
+            try:
+                await self._api.keep_live_addr(
                     self._camera["baseUrl"],
                     self._camera["jwtoken"],
                     self._camera["mac_id"],
                 )
-                if addr is not None:
-                    self._stream_source = addr
-                    self.stream.update_source(addr)
-                    _LOGGER.info("{self._camera['mac_name']} 更新播放地址为: {self._stream_source}")
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug(f"{self._camera['mac_name']} 保活请求失败: {err}")
 
-            # 调用 API 保持地址活跃状态
-            await self._api.keep_live_addr(
-                self._camera["baseUrl"], self._camera["jwtoken"], self._camera["mac_id"]
-            )
             _LOGGER.debug(f"{self._camera['mac_name']} 正在保活")
-
-            await asyncio.sleep(20)  # 保活后每 10 秒执行一次
+            await asyncio.sleep(20)

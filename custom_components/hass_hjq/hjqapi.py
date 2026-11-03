@@ -12,6 +12,14 @@ import httpx
 _LOGGER = logging.getLogger(__name__)
 
 
+class HJQAuthError(Exception):
+    """Raised when the upstream API rejects our credentials (HTTP 401)."""
+
+    def __init__(self, message: str = "unauthorized", status: int = 401):
+        super().__init__(message)
+        self.status = status
+
+
 class HJQApi:
     _instance = None
     _lock = threading.Lock()
@@ -148,8 +156,12 @@ class HJQApi:
         async with aiohttp.ClientSession() as client:
             resp = await client.get(api, params=params, headers=headers)
             _LOGGER.debug(await resp.text())
+        if resp.status == 401:
+            raise HJQAuthError("getLiveAddress unauthorized")
         # print(resp.text)
         payload = await resp.json()
+        if payload.get("code") in (401, "401") or "TOKEN" in str(payload.get("msg", "")):
+            raise HJQAuthError(f"getLiveAddress auth expired: {payload.get('msg')}")
         if not payload.get("data"):
             _LOGGER.warning(f"getLiveAddress 失败: {payload}")
             return None

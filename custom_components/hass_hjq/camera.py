@@ -29,7 +29,7 @@ async def async_setup_entry(
     cameras = await hejiaqin_api.get_camera_info()
     # entities = [HeJiaQinCamera(hass, camera, hejiaqin_api) for camera in cameras]
     entities = []
-    for camera in cameras:
+    for camera in (cameras or []):
         dev_info = await hejiaqin_api.get_device_info(
             camera["baseUrl"], camera["jwtoken"], camera["mac_id"]
         )
@@ -151,11 +151,40 @@ class HeJiaQinCamera(Camera):
             _LOGGER.error(f"Error opening stream for {self._name}: {e}")
             return self.stream
 
+    @staticmethod
+    def _is_auth_error(err) -> bool:
+        """Return True when the failure looks like an expired auth token (401)."""
+        return getattr(err, "status", None) == 401 or "401" in str(err)
+
+    async def _async_reauth(self):
+        """Drop the cached video auth and log in again."""
+        self._api.auth = None
+        await self._api.get_video_auth()
+
+    async def _async_get_live_addr(self):
+        """Call the live address API, re-logging in once if auth expired."""
+        try:
+            return await self._api.get_live_addr(
+                self._camera["baseUrl"],
+                self._camera["jwtoken"],
+                self._camera["mac_id"],
+            )
+        except Exception as err:  # noqa: BLE001
+            if not self._is_auth_error(err):
+                raise
+            _LOGGER.warning(
+                f"{self._camera['mac_name']} 直播流鉴权失效(401)，重新登录后重试"
+            )
+            await self._async_reauth()
+            return await self._api.get_live_addr(
+                self._camera["baseUrl"],
+                self._camera["jwtoken"],
+                self._camera["mac_id"],
+            )
+
     async def async_refresh_stream_source(self) -> str | None:
         """Fetch a fresh live address and remember when it expires."""
-        addr = await self._api.get_live_addr(
-            self._camera["baseUrl"], self._camera["jwtoken"], self._camera["mac_id"]
-        )
+        addr = await self._async_get_live_addr()
         if not addr:
             _LOGGER.warning(f"{self._camera['mac_name']} 获取直播流失败")
             return None

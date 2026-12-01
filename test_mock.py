@@ -7,6 +7,7 @@ imported, so no ModuleNotFoundError can escape from the sandbox.
 
 import asyncio
 import sys
+import time
 import types
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -30,7 +31,6 @@ _HA_MODULES = [
     "homeassistant.exceptions",
     "haffmpeg",
     "haffmpeg.tools",
-    "httpx",
 ]
 
 for _name in _HA_MODULES:
@@ -117,7 +117,11 @@ sys.path.insert(0, ".")
 
 from custom_components.hass_hjq import camera as camera_module  # noqa: E402
 from custom_components.hass_hjq.camera import HeJiaQinCamera  # noqa: E402
-from custom_components.hass_hjq.hjqapi import HJQApi, HJQAuthError  # noqa: E402
+from custom_components.hass_hjq.hjqapi import (  # noqa: E402
+    AUTH_REFRESH_INTERVAL,
+    HJQApi,
+    HJQAuthError,
+)
 
 CAMERA_ROW = {
     "mac_id": "mac-001",
@@ -143,7 +147,17 @@ def _fake_api(**overrides):
         api.auth = "video-auth-token-refreshed"
         return api.auth
 
+    async def _async_reauth():
+        # A complete re-login drops every cached credential, not just auth.
+        api.hjq_token = None
+        api.pass_id = None
+        api.auth = None
+        api.auth = "video-auth-token-refreshed"
+        api.hjq_token = "hjq-token-2"
+        return api.auth
+
     api.get_video_auth = AsyncMock(side_effect=_get_video_auth)
+    api.async_reauth = AsyncMock(side_effect=_async_reauth)
     api.get_camera_info = AsyncMock(return_value=None)
     api.get_device_info = AsyncMock(return_value=DEV_INFO)
     api.get_live_addr = AsyncMock(return_value="http://fake-stream.m3u8")
@@ -169,7 +183,8 @@ class SetupEntryTests(unittest.IsolatedAsyncioTestCase):
 
         await camera_module.async_setup_entry(hass, entry, _add_entities)
 
-        api.get_video_auth.assert_awaited_once()
+        # setup must not assume a pre-fetched token: get_camera_info owns the
+        # login/refresh cycle now, so only the list call is required here.
         api.get_camera_info.assert_awaited_once()
         self.assertEqual(added, [])
         api.get_device_info.assert_not_awaited()
@@ -251,7 +266,8 @@ class ReauthOn401Tests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(source, "http://fake-stream.m3u8")
         self.assertEqual(api.get_live_addr.await_count, 2)
-        api.get_video_auth.assert_awaited_once()
+        # A complete re-login is required, not just dropping api.auth.
+        api.async_reauth.assert_awaited_once()
         self.assertEqual(api.auth, "video-auth-token-refreshed")
 
     async def test_401_detected_from_plain_exception_message(self):
@@ -262,7 +278,7 @@ class ReauthOn401Tests(unittest.IsolatedAsyncioTestCase):
         cam = HeJiaQinCamera(MagicMock(name="hass"), dict(CAMERA_ROW), DEV_INFO, api)
 
         self.assertEqual(await cam.stream_source(), "http://fake-stream.m3u8")
-        api.get_video_auth.assert_awaited_once()
+        api.async_reauth.assert_awaited_once()
 
     async def test_non_auth_error_is_not_retried(self):
         api = _fake_api()
@@ -271,7 +287,7 @@ class ReauthOn401Tests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(RuntimeError):
             await cam.stream_source()
-        api.get_video_auth.assert_not_awaited()
+        api.async_reauth.assert_not_awaited()
         self.assertEqual(api.get_live_addr.await_count, 1)
 
     async def test_second_401_propagates(self):
@@ -283,16 +299,80 @@ class ReauthOn401Tests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(HJQAuthError):
             await cam.stream_source()
+        # Exactly one retry, never an unbounded recursion.
         self.assertEqual(api.get_live_addr.await_count, 2)
+        api.async_reauth.assert_awaited_once()
+
+    async def test_401_also_renews_the_camera_jwtoken(self):
+        """The per camera jwtoken expires too; it must be re-fetched."""
+        api = _fake_api()
+        fresh = dict(CAMERA_ROW, jwtoken="fake-jwt-renewed")
+        api.get_camera_info = AsyncMock(return_value=[fresh])
+        api.get_live_addr = AsyncMock(
+            side_effect=[HJQAuthError("expired"), "http://fake-stream.m3u8"]
+        )
+        cam = HeJiaQinCamera(MagicMock(name="hass"), dict(CAMERA_ROW), DEV_INFO, api)
+
+        await cam.stream_source()
+
+        self.assertEqual(cam._camera["jwtoken"], "fake-jwt-renewed")
+        api.get_camera_info.assert_awaited_once()
+        self.assertEqual(
+            api.get_live_addr.await_args_list[-1].args[1], "fake-jwt-renewed"
+        )
 
 
-def _fake_response(status, payload):
+def _fake_response(status, payload, headers=None):
     resp = MagicMock(name="ClientResponse")
     resp.status = status
     resp.text = AsyncMock(return_value=str(payload))
     resp.json = AsyncMock(return_value=payload)
-    resp.headers = {}
+    resp.headers = headers or {}
+    resp.cookies = None
     return resp
+
+
+class _FakeUpstream:
+    """Tiny scripted HTTP upstream: one queue of responses per URL fragment."""
+
+    def __init__(self, routes):
+        self.routes = {key: list(value) for key, value in routes.items()}
+        self.calls = []
+
+    def _match(self, method, url):
+        for fragment, queue in self.routes.items():
+            if fragment in url:
+                self.calls.append((method, fragment))
+                if len(queue) > 1:
+                    return queue.pop(0)
+                return queue[0]
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    def session(self):
+        upstream = self
+
+        class _Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def get(self, url, **kwargs):
+                return upstream._match("GET", url)
+
+            async def post(self, url, **kwargs):
+                return upstream._match("POST", url)
+
+        return _Session()
+
+
+def _login_ok(token, pass_id="pid-1"):
+    return _fake_response(
+        200,
+        {"code": "1000000", "data": {"passId": pass_id}},
+        headers={"Set-Cookie": f"SESSION={token}; Path=/"},
+    )
 
 
 class ApiLayer401Tests(unittest.IsolatedAsyncioTestCase):
@@ -338,6 +418,160 @@ class ApiLayer401Tests(unittest.IsolatedAsyncioTestCase):
                 await api.get_live_addr("https://base.example.com", "jwt", "mac-001"),
                 "http://fake-stream.m3u8",
             )
+
+
+class ApiKeyRegressionTests(unittest.IsolatedAsyncioTestCase):
+    """Regressions for the credential layers that used to die silently."""
+
+    def setUp(self):
+        HJQApi._instance = None
+
+    def _patch(self, upstream):
+        return patch(
+            "aiohttp.ClientSession", side_effect=lambda **kw: upstream.session()
+        )
+
+    async def test_expired_list_response_triggers_relogin(self):
+        """The old code returned None before it ever checked ``msg``.
+
+        An expired response carries no ``data`` key, so the
+        ``USER_TOKEN_OUTOFDATE`` branch was unreachable and the integration
+        registered zero camera entities.
+        """
+        upstream = _FakeUpstream(
+            {
+                "passwdLogin": [
+                    _login_ok("hjq-old", "pid-1"),
+                    _login_ok("hjq-new", "pid-1"),
+                ],
+                "loginByHJQToken": [
+                    _fake_response(200, {"data": {"token": "auth-old"}}),
+                    _fake_response(200, {"data": {"token": "auth-new"}}),
+                ],
+                "bind/queryList": [
+                    _fake_response(200, {"code": 401, "msg": "USER_TOKEN_OUTOFDATE"}),
+                    _fake_response(200, {"code": 200, "data": [dict(CAMERA_ROW)]}),
+                ],
+            }
+        )
+        api = HJQApi("13800000000", "secret")
+
+        with self._patch(upstream):
+            cameras = await api.get_camera_info()
+
+        self.assertEqual([c["mac_id"] for c in cameras], ["mac-001"])
+        # The session cookie must be renewed too, else re-login is a no-op.
+        self.assertEqual(api.hjq_token, "hjq-new")
+        self.assertEqual(api.auth, "auth-new")
+
+    async def test_expired_response_without_data_is_not_mistaken_for_success(self):
+        """``msg`` must be inspected even when ``code`` looks healthy."""
+        upstream = _FakeUpstream(
+            {
+                "passwdLogin": [
+                    _login_ok("hjq-old", "pid-1"),
+                    _login_ok("hjq-new", "pid-1"),
+                ],
+                "loginByHJQToken": [
+                    _fake_response(200, {"data": {"token": "auth-old"}}),
+                    _fake_response(200, {"data": {"token": "auth-new"}}),
+                ],
+                "bind/queryList": [
+                    _fake_response(200, {"code": 200, "msg": "USER_TOKEN_OUTOFDATE"}),
+                    _fake_response(200, {"code": 200, "data": [dict(CAMERA_ROW)]}),
+                ],
+            }
+        )
+        api = HJQApi("13800000000", "secret")
+
+        with self._patch(upstream):
+            cameras = await api.get_camera_info()
+
+        self.assertIsNotNone(cameras)
+        self.assertEqual(api.auth, "auth-new")
+
+    async def test_relogin_is_attempted_only_once(self):
+        """An endlessly rejected token must not recurse forever."""
+        upstream = _FakeUpstream(
+            {
+                "passwdLogin": [_login_ok("hjq-old", "pid-1")],
+                "loginByHJQToken": [_fake_response(200, {"data": {"token": "auth-old"}})],
+                "bind/queryList": [
+                    _fake_response(200, {"code": 401, "msg": "USER_TOKEN_OUTOFDATE"})
+                ],
+            }
+        )
+        api = HJQApi("13800000000", "secret")
+
+        with self._patch(upstream):
+            with self.assertRaises(HJQAuthError):
+                await api.get_camera_info()
+
+        list_calls = [c for c in upstream.calls if c[1] == "bind/queryList"]
+        self.assertEqual(len(list_calls), 2)  # original + exactly one retry
+
+    async def test_get_api_key_actually_returns_the_key(self):
+        """``get_api_key`` used to send the request and fall off the end."""
+        upstream = _FakeUpstream(
+            {
+                "passwdLogin": [_login_ok("hjq-token", "pid-1")],
+                "loginByApp": [
+                    _fake_response(200, {"resultCode": 0, "key": "REAL-API-KEY"})
+                ],
+            }
+        )
+        api = HJQApi("13800000000", "secret")
+
+        with self._patch(upstream):
+            self.assertEqual(await api.get_api_key(), "REAL-API-KEY")
+
+    async def test_device_info_returns_none_instead_of_keyerror(self):
+        """``get_device_info`` used to index ``["data"]`` directly."""
+        upstream = _FakeUpstream(
+            {
+                "passwdLogin": [_login_ok("hjq-old")],
+                "loginByHJQToken": [_fake_response(200, {"data": {"token": "a"}})],
+                "fullInfo": [_fake_response(200, {"code": 500, "msg": "boom"})],
+            }
+        )
+        api = HJQApi("13800000000", "secret")
+
+        with self._patch(upstream):
+            self.assertIsNone(
+                await api.get_device_info("https://base.example.com", "jwt", "mac-001")
+            )
+
+    async def test_live_expire_is_initialised(self):
+        """Camera code reads ``api.live_expire`` before any success."""
+        self.assertEqual(HJQApi("13800000000", "secret").live_expire, 0)
+
+    async def test_auth_is_refreshed_proactively_before_it_expires(self):
+        """A token past its soft TTL is renewed without waiting for a 401."""
+        api = HJQApi("13800000000", "secret")
+        api.auth = "still-valid"
+        api._auth_issued_at = time.time()
+        self.assertFalse(api._auth_needs_refresh())
+
+        api._auth_issued_at = time.time() - AUTH_REFRESH_INTERVAL - 1
+        self.assertTrue(api._auth_needs_refresh())
+
+        api.auth = None
+        self.assertTrue(api._auth_needs_refresh())
+
+    async def test_new_credentials_reset_the_singleton(self):
+        """Changing the password used to be silently ignored."""
+        first = HJQApi("13800000000", "old-password")
+        first.hjq_token = "stale"
+        first.pass_id = "stale"
+        first.auth = "stale"
+
+        second = HJQApi("13800000001", "new-password")
+
+        self.assertIs(first, second)  # still a singleton
+        self.assertEqual(second.tel, "13800000001")
+        self.assertEqual(second.pwd, "new-password")
+        self.assertIsNone(second.hjq_token)
+        self.assertIsNone(second.auth)
 
 
 if __name__ == "__main__":

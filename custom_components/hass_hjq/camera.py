@@ -11,6 +11,7 @@ from homeassistant.components.ffmpeg import async_get_image
 from homeassistant.components.stream import Stream
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -28,18 +29,33 @@ async def async_setup_entry(
 ):
     """Set up HeJiaQin cameras."""
     hejiaqin_api: HJQApi = hass.data[DOMAIN][entry.entry_id]
-    cameras = await hejiaqin_api.get_camera_info() or []
+
+    # 拿不到设备列表时必须让 config entry 失败，交给 HA 按退避重试；
+    # 以前静默创建 0 个实体，界面上表现为“集成装上了但没有摄像头”。
+    try:
+        cameras = await hejiaqin_api.get_camera_info()
+    except HJQAuthError as err:
+        raise ConfigEntryNotReady(f"和家亲账号鉴权失败: {err}") from err
+    except Exception as err:  # noqa: BLE001
+        raise ConfigEntryNotReady(f"获取摄像头列表失败: {err}") from err
+
+    if cameras is None:
+        raise ConfigEntryNotReady("获取摄像头列表失败（响应异常），稍后重试")
     if not cameras:
-        _LOGGER.warning("未获取到摄像头列表，稍后可重载集成重试")
+        # 登录成功但名下确实没有绑定设备，属于正常情况，不要无限重试。
+        _LOGGER.warning("该账号下没有已绑定的摄像头")
 
     entities = []
     for camera in cameras:
-        dev_info = await hejiaqin_api.get_device_info(
-            camera["baseUrl"], camera["jwtoken"], camera["mac_id"]
-        )
+        try:
+            dev_info = await hejiaqin_api.get_device_info(
+                camera["baseUrl"], camera["jwtoken"], camera["mac_id"]
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning(f"{camera.get('mac_name')} 获取设备信息失败: {err}")
+            dev_info = None
         if not dev_info:
             # 设备详情拿不到时仍然登记实体，避免一条坏数据让整台摄像头消失
-            _LOGGER.warning(f"{camera.get('mac_name')} 获取设备信息失败，使用占位信息")
             dev_info = {}
         entities.append(HeJiaQinCamera(hass, camera, dev_info, hejiaqin_api))
 

@@ -60,7 +60,6 @@ _TOKEN_ERROR_KEYWORDS = (
     "TOKEN_INVALID",
     "TOKEN_EXPIRED",
     "NOT_LOGIN",
-    "TOKEN",
 )
 _OK_CODES = (None, 0, 200, "0", "200")
 
@@ -196,6 +195,11 @@ class HJQApi:
         code = payload.get("code")
         if code in (401, 403, "401", "403"):
             return True
+        # Upstream reports an expired token as ``code: 200`` plus
+        # ``msg: "USER_TOKEN_OUTOFDATE"``, so the message must still be
+        # inspected even when the code looks healthy.  Only a bare generic
+        # "token" mention is ignored, which is what kept real successes
+        # (e.g. "获取token成功") from being treated as auth failures.
         msg = str(payload.get("msg") or payload.get("message") or "")
         upper = msg.upper()
         return any(keyword in upper for keyword in _TOKEN_ERROR_KEYWORDS)
@@ -313,8 +317,33 @@ class HJQApi:
         _LOGGER.info("%s 视频鉴权已更新（下次主动刷新: %.0f 秒后）", self.tel, AUTH_REFRESH_INTERVAL)
         return self.auth
 
-    async def async_reauth(self):
-        """Force a complete re-login (hjq_token + video auth)."""
+    async def async_reauth(self, full: bool = False):
+        """Renew the video token, escalating to a full login only if needed.
+
+        ``passwdLogin`` is rate limited: logging in with the account password
+        again a few seconds after the config flow already did so gets rejected
+        with ``1000001 请求过于频繁``.  Renewing therefore happens in two tiers:
+
+        * light (default) -- keep ``hjq_token`` and exchange it for a fresh
+          video token via ``loginByHJQToken``.  No password login, no risk of
+          tripping the throttle, and it is enough whenever only the video token
+          aged out.
+        * full (``full=True``) -- drop everything and log in with the password,
+          which is what a dead session cookie actually requires.
+        """
+        if not full:
+            # Only the video token is stale; the session cookie is still good.
+            self.auth = None
+            self._auth_issued_at = 0.0
+            try:
+                auth = await self.get_video_auth()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("%s 会话换取视频鉴权失败: %s", self.tel, err)
+                auth = None
+            if auth:
+                return auth
+            _LOGGER.info("%s 会话可能已失效，改用账号密码重新登录", self.tel)
+
         try:
             return await self.get_video_auth(force=True)
         except Exception as err:  # noqa: BLE001

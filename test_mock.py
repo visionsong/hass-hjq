@@ -110,6 +110,13 @@ sys.modules["homeassistant.helpers.config_validation"].config_entry_only_config_
     lambda domain: {}
 )
 
+
+class ConfigEntryNotReady(Exception):
+    """Real exception class so ``assertRaises`` can match it."""
+
+
+sys.modules["homeassistant.exceptions"].ConfigEntryNotReady = ConfigEntryNotReady
+
 # --------------------------------------------------------------------------
 # 3. Import the code under test (integration package + camera platform).
 # --------------------------------------------------------------------------
@@ -170,7 +177,12 @@ def _fake_api(**overrides):
 class SetupEntryTests(unittest.IsolatedAsyncioTestCase):
     """Scenario (a): the device list API may return None."""
 
-    async def test_none_camera_list_does_not_raise_typeerror(self):
+    async def test_none_camera_list_raises_not_ready(self):
+        """A failed list call must fail setup so HA retries with backoff.
+
+        Previously the integration silently registered zero entities, which in
+        the UI looks like "the integration installed but no cameras appear".
+        """
         api = _fake_api()  # get_camera_info -> None
         hass = MagicMock(name="hass")
         hass.data = {"hass_hjq": {"entry-1": api}}
@@ -181,7 +193,8 @@ class SetupEntryTests(unittest.IsolatedAsyncioTestCase):
         def _add_entities(entities):
             added.extend(entities)
 
-        await camera_module.async_setup_entry(hass, entry, _add_entities)
+        with self.assertRaises(ConfigEntryNotReady):
+            await camera_module.async_setup_entry(hass, entry, _add_entities)
 
         # setup must not assume a pre-fetched token: get_camera_info owns the
         # login/refresh cycle now, so only the list call is required here.
@@ -460,9 +473,11 @@ class ApiKeyRegressionTests(unittest.IsolatedAsyncioTestCase):
             cameras = await api.get_camera_info()
 
         self.assertEqual([c["mac_id"] for c in cameras], ["mac-001"])
-        # The session cookie must be renewed too, else re-login is a no-op.
-        self.assertEqual(api.hjq_token, "hjq-new")
         self.assertEqual(api.auth, "auth-new")
+        # Only the video token was stale, so the still valid session cookie is
+        # reused instead of triggering a throttled password login.
+        self.assertEqual(api.hjq_token, "hjq-old")
+        self.assertEqual(upstream.calls.count(("POST", "passwdLogin")), 1)
 
     async def test_expired_response_without_data_is_not_mistaken_for_success(self):
         """``msg`` must be inspected even when ``code`` looks healthy."""
@@ -572,6 +587,84 @@ class ApiKeyRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.pwd, "new-password")
         self.assertIsNone(second.hjq_token)
         self.assertIsNone(second.auth)
+
+
+class StartupThrottleTests(unittest.IsolatedAsyncioTestCase):
+    """Cold start must not log in with the password a second time.
+
+    The config flow already performs a ``passwdLogin``.  Home Assistant then
+    starts the platform a second later; logging in with the password again at
+    that point is rejected upstream with ``1000001 请求过于频繁``, which left
+    ``auth`` empty, made ``queryList`` fail and registered *no* camera
+    entities at all -- the "installed but no cameras" regression.
+    """
+
+    def setUp(self):
+        HJQApi._instance = None
+
+    def _patch(self, upstream):
+        return patch(
+            "aiohttp.ClientSession", side_effect=lambda **kw: upstream.session()
+        )
+
+    async def test_startup_reuses_session_instead_of_relogging(self):
+        upstream = _FakeUpstream(
+            {
+                # Only ONE password login is scripted: a second attempt would
+                # raise from the fake upstream instead of returning a response.
+                "passwdLogin": [_login_ok("hjq-from-config-flow", "pid-1")],
+                "loginByHJQToken": [
+                    _fake_response(200, {"data": {"token": "auth-video"}}),
+                ],
+                "bind/queryList": [
+                    _fake_response(200, {"code": 200, "data": [dict(CAMERA_ROW)]}),
+                ],
+            }
+        )
+        api = HJQApi("13800000000", "secret")
+
+        with self._patch(upstream):
+            # 1. config flow
+            token, pass_id = await api.get_hjqtoken_passid()
+            self.assertEqual(token, "hjq-from-config-flow")
+            # 2. startup: the light renew must reuse the session cookie
+            await api.async_reauth()
+            cameras = await api.get_camera_info()
+
+        self.assertEqual(upstream.calls.count(("POST", "passwdLogin")), 1)
+        self.assertEqual(api.hjq_token, "hjq-from-config-flow")
+        self.assertIsNotNone(cameras)
+        self.assertEqual(len(cameras), 1)
+
+    async def test_full_reauth_still_recovers_from_a_dead_session(self):
+        """A genuinely dead session cookie must still escalate to a login."""
+        upstream = _FakeUpstream(
+            {
+                "passwdLogin": [
+                    _login_ok("hjq-old", "pid-1"),
+                    _login_ok("hjq-new", "pid-1"),
+                ],
+                "loginByHJQToken": [
+                    # Session cookie is dead: exchange fails.
+                    _fake_response(200, {"code": 401, "msg": "USER_TOKEN_OUTOFDATE"}),
+                    _fake_response(200, {"data": {"token": "auth-after-login"}}),
+                ],
+                "bind/queryList": [
+                    _fake_response(200, {"code": 200, "data": [dict(CAMERA_ROW)]}),
+                ],
+            }
+        )
+        api = HJQApi("13800000000", "secret")
+
+        with self._patch(upstream):
+            await api.get_hjqtoken_passid()
+            auth = await api.async_reauth()
+            cameras = await api.get_camera_info()
+
+        self.assertEqual(auth, "auth-after-login")
+        self.assertEqual(api.hjq_token, "hjq-new")
+        self.assertEqual(upstream.calls.count(("POST", "passwdLogin")), 2)
+        self.assertIsNotNone(cameras)
 
 
 if __name__ == "__main__":

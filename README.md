@@ -1,7 +1,11 @@
 # 移动爱家（原和家亲）Home Assistant 集成
 
-~~本项目正在开发阶段~~ 暂停更新 [#23](https://github.com/XiaoMiku01/hass-hjq/issues/23) , 如果遇到 Bug 请通过 [issue](https://github.com/XiaoMiku01/hass_hjq/issues) 反馈, [这里](https://github.com/XiaoMiku01/hass_hjq/issues/3) 统计一下`可用`/`不可用`的设备  
-本人手中的设备有限, 欢迎其他开发者贡献代码  
+本项目 fork 自 [XiaoMiku01/hass-hjq](https://github.com/XiaoMiku01/hass-hjq)。
+本分支的主要改动是**修复登录凭证过期后集成静默失效、必须重启 Home Assistant 才能恢复**的问题，
+详见下方 [关于登录过期](#关于登录过期)。
+
+> **前置依赖**：需要 Home Assistant 已启用 `ffmpeg` 集成（取图与转码都依赖它）。
+> 一般安装 HA OS / Supervised 时自带；Docker 部署请确认镜像内已包含 ffmpeg。
 
 ## 支持设备
 
@@ -11,15 +15,25 @@
 -   [ ] 其他设备接入（待定）
 -   [ ] 摄像头事件上报
 
-## 使用方法
+## 安装
 
-1. 使用你选择的工具打开 Home Assistant 配置的目录（你可以在该目录中找到 `configuration.yaml` 文件）。
-2. 如果该目录中没有 `custom_components` 文件夹，则需要创建一个。
-3. 在 `custom_components` 文件夹中，创建一个名为 `hass_hjq` 的新文件夹。
-4. 从该仓库的 `custom_components/hass_hjq/` 目录中下载所有文件。
-5. 将下载的文件放入你刚创建的 `hass_hjq` 文件夹中。
-6. 重启 Home Assistant。
-7. 在 Home Assistant 的 UI 中，进入 “设置” -> “集成”，点击 “+” 并搜索 “移动爱家（原和家亲）”。
+### 方式一：HACS 自定义存储库（推荐，可自动更新）
+
+1. 打开 HACS → 右上角三个点 → **自定义存储库**。
+2. 仓库地址填 `https://github.com/visionsong/hass-hjq`，类别选 **集成（Integration）**，点添加。
+3. 在 HACS 中搜索「移动爱家」或「和家亲」，进入后点 **下载**。
+4. **重启 Home Assistant**。
+5. 「设置」→「设备与服务」→「添加集成」→ 搜索「移动爱家（原和家亲）」。
+6. 输入和家亲手机号与密码。
+
+### 方式二：手动安装
+
+1. 下载本仓库 `main` 分支。
+2. 把 `custom_components/hass_hjq` 整个目录放到你的 Home Assistant 配置目录下的 `custom_components/` 中。
+3. 重启 Home Assistant，然后同上第 5、6 步添加集成。
+
+> 安装后如果集成没有出现在搜索列表里，先检查目录名是否为 `hass_hjq`（不是 `hass-hjq`），
+> 再看「设置」→「系统」→「日志」里有没有 `hass_hjq` 相关的报错。
 
 ## 相关问题
 

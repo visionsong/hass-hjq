@@ -34,9 +34,12 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     token, pass_id = await HJQApi(
         tel=data[CONF_USERNAME], pwd=data[CONF_PASSWORD]
     ).get_hjqtoken_passid()
-    if token + pass_id != "":
-        return {"title": f"用户: {data[CONF_USERNAME]}"}
-    raise InvalidAuth
+
+    # 登录失败时上游返回 (None, None)；直接做字符串拼接会抛 TypeError。
+    if not token or not pass_id:
+        raise InvalidAuth
+
+    return {"title": f"用户: {data[CONF_USERNAME]}"}
 
 
 class ConfigFlow(ConfigFlow, domain=DOMAIN):

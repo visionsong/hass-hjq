@@ -2,6 +2,8 @@
     "config": {
         "step": {
             "user": {
+                "title": "和家亲登录",
+                "description": "请输入您的和家亲账号信息",
                 "data": {
                     "username": "[%key:common::config_flow::data::username%]",
                     "password": "[%key:common::config_flow::data::password%]"
@@ -9,6 +11,7 @@
             }
         },
         "error": {
+            "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
             "invalid_auth": "[%key:common::config_flow::error::invalid_auth%]",
             "unknown": "[%key:common::config_flow::error::unknown%]"
         },

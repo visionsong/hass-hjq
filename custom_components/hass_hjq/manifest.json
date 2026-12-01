@@ -1,15 +1,12 @@
 {
     "domain": "hass_hjq",
     "name": "移动爱家（原和家亲）",
-    "codeowners": ["@XiaoMiku01"],
+    "codeowners": ["@visionsong"],
     "config_flow": true,
     "dependencies": ["ffmpeg"],
-    "documentation": "https://github.com/XiaoMiku01/hass-hjq",
-    "homekit": {},
+    "documentation": "https://github.com/visionsong/hass-hjq",
     "iot_class": "cloud_polling",
-    "issue_tracker": "https://github.com/XiaoMiku01/hass-hjq/issues",
+    "issue_tracker": "https://github.com/visionsong/hass-hjq/issues",
     "requirements": [],
-    "ssdp": [],
-    "version": "0.1.1",
-    "zeroconf": []
+    "version": "0.2.0"
 }

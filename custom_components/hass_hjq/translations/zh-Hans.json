@@ -2,16 +2,21 @@
     "config": {
         "step": {
             "user": {
+                "title": "和家亲登录",
+                "description": "请输入您的和家亲账号信息",
                 "data": {
                     "username": "手机号",
                     "password": "密码"
-                },
-                "title": "和家亲登录",
-                "description": "请输入您的和家亲账号信息"
+                }
             }
         },
         "error": {
-            "invalid_auth": "登录失败，请检查您的账号和密码"
+            "cannot_connect": "无法连接，请检查网络后重试",
+            "invalid_auth": "登录失败，请检查您的账号和密码",
+            "unknown": "未知错误"
+        },
+        "abort": {
+            "already_configured": "该账号已配置"
         }
     }
 }

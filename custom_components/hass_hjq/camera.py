@@ -5,9 +5,7 @@ import logging
 import time
 
 import aiohttp
-from haffmpeg.tools import IMAGE_JPEG
 from homeassistant.components.camera import Camera, CameraEntityFeature
-from homeassistant.components.ffmpeg import async_get_image
 from homeassistant.components.stream import Stream
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -134,6 +132,23 @@ class HeJiaQinCamera(Camera):
         source = await self.stream_source()
         if not source:
             return None
+
+        # ``ffmpeg``/``haffmpeg`` are imported lazily on purpose.  A missing
+        # ffmpeg binary or a missing ``ha-ffmpeg`` package must only cost us
+        # the still image, never the whole camera platform: a module level
+        # import here would make Home Assistant fail to load this platform
+        # and the entity would silently never appear.
+        try:
+            from haffmpeg.tools import IMAGE_JPEG
+            from homeassistant.components.ffmpeg import async_get_image
+        except ImportError as err:
+            _LOGGER.warning(
+                "%s 无法获取截图，缺少 ffmpeg 支持：%s（直播流不受影响）",
+                self._name,
+                err,
+            )
+            return None
+
         return await async_get_image(
             self.hass,
             source,

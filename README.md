@@ -35,6 +35,28 @@
 > 安装后如果集成没有出现在搜索列表里，先检查目录名是否为 `hass_hjq`（不是 `hass-hjq`），
 > 再看「设置」→「系统」→「日志」里有没有 `hass_hjq` 相关的报错。
 
+### 装了集成却一个 camera 实体都没有
+
+先看「设置」→「系统」→「日志」里有没有 `custom_components.hacs` 的下载报错，例如：
+
+```
+Download failed - Got status code 404 when trying to download
+https://github.com/visionsong/hass-hjq/archive/refs/heads/<一串 commit 哈希>.zip
+Failed to download zipball
+```
+
+出现这个说明 HACS 没能拿到版本号，回退成拿 commit 哈希当分支名去下载，
+必然 404。HACS 随即清空集成目录，于是「集成」页面还显示已安装，
+但实体一个都不会创建。解决办法：在 HACS 里**重新下载**一次，
+或直接改用下面「方式二：手动安装」。本仓库的正常安装前提是
+**GitHub Releases 页面上有正式发布版本**，HACS 从那里读取版本号。
+
+如果日志里没有 HACS 报错，而是 `hass_hjq` 的 `camera` 平台加载失败
+（提示 `haffmpeg` / `ffmpeg` 相关 `ModuleNotFoundError` 或 `ImportError`），
+说明容器内缺少 ffmpeg 支持。0.2.2 起已把 ffmpeg 相关导入改为惰性加载：
+缺 ffmpeg 只会导致**截图不可用**，直播流和实体本身不受影响，
+不会再出现整个平台加载失败、一个实体都没有的情况。
+
 ## 相关问题
 
 1. 和家亲的监控只有网络流, 没有发现 rstp/onvif 本地流
